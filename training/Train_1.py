@@ -10,8 +10,9 @@ import os
 import random
 
 # ==== CONFIG ====
-DATA_DIR = r"D:\Protein_Cancer\Protein_Project\dataset_images" 
-SAVE_DIR = r"D:\Protein_Cancer\Protein_Project\models_3"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(PROJECT_ROOT, "dataset_images")
+SAVE_DIR = os.path.join(PROJECT_ROOT, "models_3")
 os.makedirs(SAVE_DIR, exist_ok=True)
 
 MODEL_LIST = ["inception_v3", "efficientnet_b4", "densenet201"]
@@ -29,6 +30,8 @@ LABEL_SMOOTHING = 0.05
 
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if device.type == "cuda":
+    torch.set_float32_matmul_precision("high")
 print(f"\n🔥 Using: {device}")
 if device.type == "cuda":
     print("GPU:", torch.cuda.get_device_name(0), "\n")
@@ -124,7 +127,7 @@ def train_model(name):
 
     optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS)
-    scaler = torch.cuda.amp.GradScaler()
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
 
     best_recall = 0.0
     patience_counter = 0
@@ -137,9 +140,10 @@ def train_model(name):
         optimizer.zero_grad()
 
         for i, (imgs, lbls) in enumerate(loop):
-            imgs, lbls = imgs.to(device), lbls.float().unsqueeze(1).to(device)
+            imgs = imgs.to(device, non_blocking=True)
+            lbls = lbls.float().unsqueeze(1).to(device, non_blocking=True)
 
-            with torch.cuda.amp.autocast():
+            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                 out = model(imgs)
                 loss = criterion(out, lbls) / ACCUM_STEPS
 

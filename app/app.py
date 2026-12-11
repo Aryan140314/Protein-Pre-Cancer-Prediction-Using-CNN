@@ -5,6 +5,8 @@ Advanced CNN-based protein structure analysis for cancer detection
 
 import os
 import sys
+import gc
+import tempfile
 import base64
 import importlib.util
 from io import BytesIO
@@ -13,7 +15,6 @@ from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass
 
 import streamlit as st
-import streamlit.components.v1 as components
 import torch
 import torch.nn as nn
 from torchvision import models, transforms
@@ -22,6 +23,8 @@ import numpy as np
 import cv2
 import timm
 import py3Dmol
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 from pytorch_grad_cam import GradCAM
@@ -45,7 +48,7 @@ except ImportError:
 @dataclass
 class Config:
     """Centralized configuration"""
-    PROJECT_ROOT: str = r"D:\Protein_Cancer\Protein_Project"
+    PROJECT_ROOT: str = str(Path(__file__).resolve().parent.parent)
     MODEL_DIR: str = None
     PREPROCESS_PATH: str = None
     
@@ -70,11 +73,13 @@ class Config:
     
     def __post_init__(self):
         self.MODEL_DIR = os.path.join(self.PROJECT_ROOT, "models_3")
-        self.PREPROCESS_PATH = os.path.join(self.PROJECT_ROOT, "Advance_pre-processing.py")
+        self.PREPROCESS_PATH = os.path.join(self.PROJECT_ROOT, "preprocessing", "Advance_pre-processing.py")
         self.PATH_DENSE = os.path.join(self.MODEL_DIR, "densenet201_best.pth")
         self.PATH_EFF = os.path.join(self.MODEL_DIR, "efficientnet_b4_best.pth")
         self.PATH_SER = os.path.join(self.MODEL_DIR, "seresnet50_best.pth")
         self.DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if self.DEVICE.type == "cuda":
+            torch.set_float32_matmul_precision("high")
         self.IMG_NORM_MEAN = [0.485, 0.456, 0.406]
         self.IMG_NORM_STD = [0.229, 0.224, 0.225]
 
@@ -420,7 +425,7 @@ class ModelManager:
                 for attr, value in classifier_config.items():
                     setattr(model, attr, value)
             
-            model.load_state_dict(torch.load(model_path, map_location=self.config.DEVICE))
+            model.load_state_dict(torch.load(model_path, map_location=self.config.DEVICE, weights_only=True))
             model.to(self.config.DEVICE).eval()
             self.models[name] = model
             return True
@@ -445,7 +450,7 @@ class ModelManager:
             self.config.PATH_EFF,
             lambda: models.efficientnet_b4(weights=None),
             {"classifier": nn.Sequential(
-                models.efficientnet_b4(weights=None).classifier[0],
+                nn.Dropout(p=0.4, inplace=True),
                 nn.Linear(1792, 1)
             )}
         )
@@ -462,7 +467,26 @@ class ModelManager:
             st.error("❌ No models loaded successfully. Please check model paths.")
             st.stop()
         
-        st.success(f"✅ Loaded {len(self.models)} model(s): {', '.join(self.models.keys())}")
+        # Only target layers need gradients for Grad-CAM; freezing earlier
+        # layers cuts Grad-CAM peak VRAM and backward time without changing output.
+        for model_name, model in self.models.items():
+            for param in model.parameters():
+                param.requires_grad_(False)
+            target_layers = self.get_target_layer(model_name)
+            if target_layers:
+                for layer in target_layers:
+                    for param in layer.parameters():
+                        param.requires_grad_(True)
+        
+        if self.config.DEVICE.type == "cuda":
+            dummy = torch.zeros(1, 3, 299, 299, device=self.config.DEVICE)
+            with torch.inference_mode():
+                for model in self.models.values():
+                    model(dummy)
+            del dummy
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        gc.collect()
     
     def predict(self, input_tensor: torch.Tensor) -> Dict[str, float]:
         """
@@ -473,7 +497,7 @@ class ModelManager:
         """
         predictions = {}
         
-        with torch.no_grad():
+        with torch.inference_mode():
             for name, model in self.models.items():
                 output = torch.sigmoid(model(input_tensor)).item()
                 cancer_prob = 1.0 - output  # Convert to cancer probability
@@ -507,6 +531,7 @@ class GradCAMVisualizer:
     @staticmethod
     def generate(model: nn.Module, target_layer: List, 
                  input_tensor: torch.Tensor, img_pil: Image.Image) -> Optional[Image.Image]:
+        cam = None
         try:
             class CancerTarget:
                 def __call__(self, model_output):
@@ -527,6 +552,14 @@ class GradCAMVisualizer:
         except Exception as e:
             st.warning(f"⚠️ Grad-CAM generation failed: {str(e)}")
             return None
+        finally:
+            if cam is not None and hasattr(cam, "activations_and_grads"):
+                cam.activations_and_grads.release()
+            del cam
+            model.zero_grad(set_to_none=True)
+            gc.collect()
+            if next(model.parameters()).is_cuda:
+                torch.cuda.empty_cache()
 
 # ============================================================================
 # PDF REPORT GENERATOR
@@ -552,9 +585,9 @@ class ReportGenerator:
         Returns:
             PDF file as bytes
         """
-        pdf_filename = "temp_diagnostic_report.pdf"
+        pdf_buffer = BytesIO()
         
-        with PdfPages(pdf_filename) as pdf:
+        with PdfPages(pdf_buffer) as pdf:
             # Page 1: Main Report
             self._generate_main_page(pdf, protein_data, model_predictions, 
                                      final_diagnosis, confidence)
@@ -562,15 +595,8 @@ class ReportGenerator:
             # Page 2: Advanced Analytics
             self._generate_analytics_page(pdf, protein_data, model_predictions)
         
-        # Read and return PDF bytes
-        with open(pdf_filename, "rb") as f:
-            pdf_bytes = f.read()
-        
-        # Cleanup
-        if os.path.exists(pdf_filename):
-            os.remove(pdf_filename)
-        
-        return pdf_bytes
+        pdf_buffer.seek(0)
+        return pdf_buffer.getvalue()
     
     def _generate_main_page(self, pdf, protein_data, model_predictions, 
                             final_diagnosis, confidence):
@@ -771,6 +797,10 @@ def render_sidebar():
                 width=90)
         
         st.markdown("## ⚙️ Settings")
+        if config.DEVICE.type == "cuda":
+            st.caption(f"⚡ GPU Active: {torch.cuda.get_device_name(0)}")
+        else:
+            st.caption("🖥️ Device: CPU")
         
         # Visualization mode
         st.markdown("### Visualization Mode")
@@ -822,18 +852,20 @@ def render_sidebar():
         
         return view_mode, uploaded_file
 
-def render_3d_viewer(pdb_content: str):
-    """Render interactive 3D protein structure viewer"""
-    st.markdown('<div class="custom-card"><h3>🧊 3D Structure Viewer</h3>', unsafe_allow_html=True)
-    
+def _build_3d_viewer_html(pdb_content: str) -> str:
+    """Build 3Dmol HTML for a PDB structure."""
     view = py3Dmol.view(width=500, height=400)
     view.addModel(pdb_content, "pdb")
     view.setStyle({"cartoon": {"color": "spectrum"}})
     view.zoomTo()
-    view.spin("y")
     view.zoom(1.2)
+    return view._make_html()
+
+def render_3d_viewer(pdb_content: str):
+    """Render interactive 3D protein structure viewer"""
+    st.markdown('<div class="custom-card"><h3>🧊 3D Structure Viewer</h3>', unsafe_allow_html=True)
     
-    components.html(view._make_html(), height=400)
+    st.iframe(_build_3d_viewer_html(pdb_content), height=400)
     st.markdown('</div>', unsafe_allow_html=True)
 
 def render_biological_indicators(protein_data: dict):
@@ -910,6 +942,126 @@ def render_diagnosis_card(diagnosis: str, confidence: float):
     </div>
     """, unsafe_allow_html=True)
 
+@st.cache_resource(show_spinner=False)
+def get_preprocess_module(preprocess_path: str):
+    """Load and cache the preprocessing module once per server."""
+    spec = importlib.util.spec_from_file_location("prep", preprocess_path)
+    prep = importlib.util.module_from_spec(spec)
+    sys.modules["prep"] = prep
+    spec.loader.exec_module(prep)
+    return prep
+
+
+@st.cache_resource(show_spinner="🔄 Loading AI models onto GPU...")
+def get_model_manager(_config: Config) -> ModelManager:
+    """Load, move to GPU, and warm up all models once."""
+    manager = ModelManager(_config)
+    manager.load_all_models()
+    return manager
+
+
+@st.cache_data(show_spinner=False, max_entries=1)
+def analyze_pdb_cached(pdb_bytes: bytes, preprocess_path: str):
+    """Cache PDB parsing, GPU biophysical image generation, and structural metrics."""
+    prep = get_preprocess_module(preprocess_path)
+    pdb_content = pdb_bytes.decode("utf-8", errors="replace")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdb") as tmp:
+        tmp.write(pdb_bytes)
+        tmp_path = tmp.name
+
+    try:
+        data = prep.extract_features(tmp_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    if data is None:
+        return None
+
+    coords, b_factors = data
+    img_bgr, dist_matrix = prep.create_rgb_image(coords, b_factors)
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    img_pil = Image.fromarray(img_rgb)
+
+    analyzer = ProteinAnalyzer()
+    protein_len = len(coords)
+    alpha_len, beta_len = analyzer.compute_secondary_structure(pdb_content)
+    _, hydrophobic_pct = analyzer.compute_residue_properties(pdb_content)
+
+    alpha_pct = safe_divide(alpha_len, protein_len) * 100
+    beta_pct = safe_divide(beta_len, protein_len) * 100
+    coil_len = max(0, protein_len - alpha_len - beta_len)
+    coil_pct = safe_divide(coil_len, protein_len) * 100
+    alpha_beta_ratio = safe_divide(alpha_len, beta_len)
+    alpha_beta_text = f"{alpha_beta_ratio:.2f}" if beta_len > 0 else "N/A"
+
+    avg_conf = float(np.mean(b_factors)) if len(b_factors) > 0 else 0.0
+    density = float(np.mean(dist_matrix < config.DISTANCE_THRESHOLD)) if dist_matrix is not None else 0.0
+    bf_arr = np.array(b_factors) if len(b_factors) > 0 else np.array([0.0])
+    disorder_score = float((bf_arr > config.HIGH_BFACTOR_THRESHOLD).mean() * 100.0)
+    instab_score = analyzer.calculate_instability_score(avg_conf, density)
+
+    try:
+        neighbour_counts = (dist_matrix < config.DISTANCE_THRESHOLD).sum(axis=1) - 1
+        mutation_vulnerability = float((neighbour_counts < 10).mean() * 100.0)
+    except Exception:
+        mutation_vulnerability = 0.0
+
+    struct_class = analyzer.classify_structure(alpha_pct, beta_pct, coil_pct)
+    protein_data = {
+        'protein_len': protein_len,
+        'total_atoms': len(b_factors),
+        'alpha_len': alpha_len,
+        'alpha_pct': alpha_pct,
+        'beta_len': beta_len,
+        'beta_pct': beta_pct,
+        'coil_len': coil_len,
+        'coil_pct': coil_pct,
+        'alpha_beta_text': alpha_beta_text,
+        'hydrophobic_pct': hydrophobic_pct,
+        'struct_class': struct_class,
+        'avg_conf': avg_conf,
+        'density': density,
+        'instab_score': instab_score,
+        'disorder_score': disorder_score,
+        'mutation_vulnerability': mutation_vulnerability
+    }
+    return img_pil, protein_data
+
+
+@st.cache_data(show_spinner=False, max_entries=1)
+def predict_and_gradcam_cached(
+    pdb_bytes: bytes,
+    target_models: Tuple[str, ...],
+    _img_pil: Image.Image,
+    _model_manager: ModelManager,
+    _config: Config
+):
+    """Run GPU inference and Grad-CAM heatmaps with caching per file & model view."""
+    transform = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize(_config.IMG_NORM_MEAN, _config.IMG_NORM_STD)
+    ])
+    input_tensor = transform(_img_pil).unsqueeze(0).to(_config.DEVICE, non_blocking=True)
+    model_predictions = _model_manager.predict(input_tensor)
+
+    heatmaps = []
+    for model_name in target_models:
+        if model_name in _model_manager.models:
+            target_layer = _model_manager.get_target_layer(model_name)
+            if target_layer:
+                heatmap = GradCAMVisualizer.generate(
+                    _model_manager.models[model_name],
+                    target_layer,
+                    input_tensor,
+                    _img_pil
+                )
+                if heatmap:
+                    heatmaps.append((model_name, img_to_base64(heatmap)))
+    return model_predictions, heatmaps
+
+
 def main():
     """Main application logic"""
     
@@ -919,24 +1071,19 @@ def main():
     # Render sidebar and get controls
     view_mode, uploaded_file = render_sidebar()
     
-    # Load preprocessing module
+    # Load preprocessing module (cached)
     if not os.path.exists(config.PREPROCESS_PATH):
         st.error(f"❌ Preprocessing script not found: {config.PREPROCESS_PATH}")
         st.stop()
     
     try:
-        spec = importlib.util.spec_from_file_location("prep", config.PREPROCESS_PATH)
-        prep = importlib.util.module_from_spec(spec)
-        sys.modules["prep"] = prep
-        spec.loader.exec_module(prep)
+        get_preprocess_module(config.PREPROCESS_PATH)
     except Exception as e:
         st.error(f"❌ Failed to load preprocessing module: {str(e)}")
         st.stop()
     
-    # Load models
-    with st.spinner("🔄 Loading AI models..."):
-        model_manager = ModelManager(config)
-        model_manager.load_all_models()
+    # Load models once onto GPU (cached)
+    model_manager = get_model_manager(config)
     
     # Main logic
     if not uploaded_file:
@@ -957,94 +1104,34 @@ def main():
             """)
         return
     
-    # Process uploaded file
-    pdb_path = "temp_input.pdb"
-    with open(pdb_path, "wb") as f:
-        f.write(uploaded_file.getbuffer())
-    
     try:
-        # Read PDB content
-        with open(pdb_path, "r") as f:
-            pdb_content = f.read()
+        pdb_bytes = uploaded_file.getvalue()
         
-        # Preprocessing
-        with st.spinner("🔬 Analyzing protein structure..."):
-            data = prep.extract_features(pdb_path)
-            if data is None:
+        # Preprocessing & structural analysis (GPU + cached)
+        with st.spinner("🔬 Analyzing protein structure on GPU..."):
+            analyzed = analyze_pdb_cached(pdb_bytes, config.PREPROCESS_PATH)
+            if analyzed is None:
                 st.error("❌ Invalid PDB file or preprocessing failed")
                 return
-            
-            coords, b_factors = data
-            img_bgr, dist_matrix = prep.create_rgb_image(coords, b_factors)
-            img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-            img_pil = Image.fromarray(img_rgb)
-        
-        # Analyze protein structure
-        analyzer = ProteinAnalyzer()
-        
-        protein_len = len(coords)
-        
-        # NOTE: Using the updated Biotite function if available
-        alpha_len, beta_len = analyzer.compute_secondary_structure(pdb_content)
-        total_residues, hydrophobic_pct = analyzer.compute_residue_properties(pdb_content)
-        
-        # Calculate percentages
-        alpha_pct = safe_divide(alpha_len, protein_len) * 100
-        beta_pct = safe_divide(beta_len, protein_len) * 100
-        coil_len = max(0, protein_len - alpha_len - beta_len)
-        coil_pct = safe_divide(coil_len, protein_len) * 100
-        
-        alpha_beta_ratio = safe_divide(alpha_len, beta_len)
-        alpha_beta_text = f"{alpha_beta_ratio:.2f}" if beta_len > 0 else "N/A"
-        
-        # Calculate metrics
-        avg_conf = float(np.mean(b_factors)) if len(b_factors) > 0 else 0.0
-        density = float(np.mean(dist_matrix < config.DISTANCE_THRESHOLD)) if dist_matrix is not None else 0.0
-        
-        bf_arr = np.array(b_factors) if len(b_factors) > 0 else np.array([0.0])
-        disorder_score = float((bf_arr > config.HIGH_BFACTOR_THRESHOLD).mean() * 100.0)
-        
-        instab_score = analyzer.calculate_instability_score(avg_conf, density)
-        
-        # Mutation vulnerability
-        try:
-            neighbour_counts = (dist_matrix < config.DISTANCE_THRESHOLD).sum(axis=1) - 1
-            mutation_vulnerability = float((neighbour_counts < 10).mean() * 100.0)
-        except Exception:
-            mutation_vulnerability = 0.0
-        
-        struct_class = analyzer.classify_structure(alpha_pct, beta_pct, coil_pct)
-        
-        # Prepare protein data dict
-        protein_data = {
-            'protein_len': protein_len,
-            'total_atoms': len(b_factors),
-            'alpha_len': alpha_len,
-            'alpha_pct': alpha_pct,
-            'beta_len': beta_len,
-            'beta_pct': beta_pct,
-            'coil_len': coil_len,
-            'coil_pct': coil_pct,
-            'alpha_beta_text': alpha_beta_text,
-            'hydrophobic_pct': hydrophobic_pct,
-            'struct_class': struct_class,
-            'avg_conf': avg_conf,
-            'density': density,
-            'instab_score': instab_score,
-            'disorder_score': disorder_score,
-            'mutation_vulnerability': mutation_vulnerability
-        }
-        
-        # Prepare input tensor
-        transform = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize(config.IMG_NORM_MEAN, config.IMG_NORM_STD)
-        ])
-        input_tensor = transform(img_pil).unsqueeze(0).to(config.DEVICE)
-        
-        # Model predictions
-        with st.spinner("🤖 Running AI inference..."):
-            model_predictions = model_manager.predict(input_tensor)
+            img_pil, protein_data = analyzed
+
+        # Determine which models to show for Grad-CAM
+        if view_mode == "All Models (Comparison)":
+            target_models = ("DenseNet201", "EfficientNetB4", "SE-ResNet50")
+        elif "DenseNet" in view_mode:
+            target_models = ("DenseNet201",)
+        elif "EfficientNet" in view_mode:
+            target_models = ("EfficientNetB4",)
+        elif "SE-ResNet" in view_mode:
+            target_models = ("SE-ResNet50",)
+        else:
+            target_models = ()
+
+        # Model predictions & Grad-CAM on GPU (cached)
+        with st.spinner("🤖 Running AI inference & Grad-CAM on GPU..."):
+            model_predictions, heatmaps = predict_and_gradcam_cached(
+                pdb_bytes, target_models, img_pil, model_manager, config
+            )
         
         # Calculate ensemble prediction
         final_prob = np.mean(list(model_predictions.values()))
@@ -1058,7 +1145,7 @@ def main():
         col1, col2, col3 = st.columns(3)
         
         with col1:
-            render_3d_viewer(pdb_content)
+            render_3d_viewer(pdb_bytes.decode("utf-8", errors="replace"))
         
         with col2:
             render_biological_indicators(protein_data)
@@ -1137,34 +1224,6 @@ def main():
         st.markdown("---")
         st.markdown("### 🧠 AI Vision (Grad-CAM Analysis)")
         st.markdown("*Highlighted regions indicate areas the AI models focus on for cancer prediction*")
-        
-        # Determine which models to show
-        if view_mode == "All Models (Comparison)":
-            target_models = ["DenseNet201", "EfficientNetB4", "SE-ResNet50"]
-        elif "DenseNet" in view_mode:
-            target_models = ["DenseNet201"]
-        elif "EfficientNet" in view_mode:
-            target_models = ["EfficientNetB4"]
-        elif "SE-ResNet" in view_mode:
-            target_models = ["SE-ResNet50"]
-        else:
-            target_models = []
-        
-        # Generate heatmaps
-        heatmaps = []
-        with st.spinner("🔥 Generating neural heatmaps..."):
-            for model_name in target_models:
-                if model_name in model_manager.models:
-                    target_layer = model_manager.get_target_layer(model_name)
-                    if target_layer:
-                        heatmap = GradCAMVisualizer.generate(
-                            model_manager.models[model_name],
-                            target_layer,
-                            input_tensor,
-                            img_pil
-                        )
-                        if heatmap:
-                            heatmaps.append((model_name, img_to_base64(heatmap)))
         
         # Display heatmaps
         cols = st.columns(len(heatmaps) + 1)
@@ -1267,7 +1326,7 @@ def main():
         
         col_a, col_b = st.columns([1, 2])
         with col_a:
-            if st.button("📥 Generate PDF Report", use_container_width=True):
+            if st.button("📥 Generate PDF Report", width="stretch"):
                 with st.spinner("📝 Generating comprehensive PDF report..."):
                     # Use the ReportGenerator class
                     report_gen = ReportGenerator(config)
@@ -1280,7 +1339,7 @@ def main():
                         data=pdf_bytes,
                         file_name=f"protein_diagnosis_{uploaded_file.name.split('.')[0]}.pdf",
                         mime="application/pdf",
-                        use_container_width=True
+                        width="stretch"
                     )
                     st.success("✅ Report generated successfully!")
         
@@ -1290,10 +1349,6 @@ def main():
     except Exception as e:
         st.error(f"❌ An error occurred during analysis: {str(e)}")
         st.exception(e)
-    
-    finally:
-        if os.path.exists(pdb_path):
-            os.remove(pdb_path)
 
 # ============================================================================
 # APPLICATION ENTRY POINT

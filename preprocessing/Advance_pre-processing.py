@@ -4,17 +4,22 @@ import json
 import math
 import numpy as np
 import cv2
+import torch
+import torch.nn.functional as F
 from Bio.PDB import PDBParser, MMCIFParser
 from tqdm import tqdm
 import warnings
 
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
 # ---------------- CONFIG ----------------
 # Update these paths if needed
-RAW_PDB_DIR    = r"D:\Protein_Cancer\Protein_Project\raw_pdb"
-OUTPUT_IMG_DIR = r"D:\Protein_Cancer\Protein_Project\dataset_images"
-BIO_FEAT_PATH  = r"D:\Protein_Cancer\Protein_Project\bio_features.npy"
-META_JSON_PATH = r"D:\Protein_Cancer\Protein_Project\metadata.json"
-CANCER_ID_CSV  = r"D:\Protein_Cancer\Protein_Project\final_mapping.csv" # List of Cancer IDs
+PROJECT_ROOT   = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RAW_PDB_DIR    = os.path.join(PROJECT_ROOT, "dataset_raw")
+OUTPUT_IMG_DIR = os.path.join(PROJECT_ROOT, "dataset_images")
+BIO_FEAT_PATH  = os.path.join(PROJECT_ROOT, "data", "bio_features.npy")
+META_JSON_PATH = os.path.join(PROJECT_ROOT, "data", "metadata.json")
+CANCER_ID_CSV  = os.path.join(PROJECT_ROOT, "data", "final_mapping.csv") # List of Cancer IDs
 
 IMG_SIZE        = 299        
 MAX_DIST        = 40.0       # for distance normalization
@@ -81,6 +86,37 @@ def smart_resize(img):
     return cv2.resize(pad_img, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
 
 def create_rgb_image(coords, b_factors):
+    if DEVICE.type == "cuda":
+        with torch.no_grad():
+            c = torch.as_tensor(coords, dtype=torch.float32, device=DEVICE)
+            b = torch.as_tensor(b_factors, dtype=torch.float32, device=DEVICE)
+            dist_t = torch.cdist(c.unsqueeze(0), c.unsqueeze(0), compute_mode="donot_use_mm_for_euclid_dist").squeeze(0)
+
+            dist_norm = torch.clamp(dist_t, 0.0, MAX_DIST) / MAX_DIST
+            ch_red = ((1.0 - dist_norm) * 255.0).to(torch.uint8)
+
+            b_norm = torch.clamp(b / 100.0, 0.0, 1.0)
+            ch_green = (torch.outer(b_norm, b_norm) * 255.0).to(torch.uint8)
+
+            z = c[:, 2]
+            dz = z.unsqueeze(1) - z.unsqueeze(0)
+            dz_min = dz.min()
+            dz_max = dz.max()
+            if dz_max > dz_min:
+                ch_blue = ((dz - dz_min) / (dz_max - dz_min) * 255.0).to(torch.uint8)
+            else:
+                ch_blue = torch.zeros_like(dz, dtype=torch.uint8)
+
+            stacked = torch.stack([ch_blue, ch_green, ch_red], dim=0).unsqueeze(0).float()
+            interp_mode = "area" if c.shape[0] >= IMG_SIZE else "bilinear"
+            interp_kwargs = {"align_corners": False} if interp_mode == "bilinear" else {}
+            resized = F.interpolate(stacked, size=(IMG_SIZE, IMG_SIZE), mode=interp_mode, **interp_kwargs)
+            img = resized.squeeze(0).permute(1, 2, 0).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+            dist_np = dist_t.cpu().numpy()
+            del c, b, dist_t, dist_norm, ch_red, b_norm, ch_green, z, dz, ch_blue, stacked, resized
+        return img, dist_np
+
+    # CPU fallback
     # --- Channel 1 (RED): Distance Map ---
     diff = coords[:, None, :] - coords[None, :, :]
     dist = np.linalg.norm(diff, axis=2)

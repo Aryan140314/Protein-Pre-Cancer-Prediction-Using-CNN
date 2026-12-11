@@ -1,0 +1,10 @@
+/.devcontainer
+/.pytest_cache
+/.venv
+/requirements.txt.txt
+/UP000005640_9606_HUMAN_v6.tar
+/dataset_images
+/dataset_raw
+/For Testing/cancer 3d/dataset_raw
+__pycache__/
+*.py[cod]
